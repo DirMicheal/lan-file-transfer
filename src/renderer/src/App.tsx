@@ -5,6 +5,7 @@ import TransferList from './components/TransferList';
 import Settings from './components/Settings';
 import Notifications from './components/Notifications';
 import TransferRequestModal from './components/TransferRequestModal';
+import HelpModal from './components/HelpModal';
 import Header from './components/Header';
 import { Device, TransferTask, AppSettings, TransferRequest } from '@shared/types';
 
@@ -108,6 +109,7 @@ const App: React.FC = () => {
       </div>
 
       <TransferRequestModal />
+      <HelpModal />
       <Notifications />
     </div>
   );

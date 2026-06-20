@@ -10,6 +10,7 @@ interface AppState {
   isDragging: boolean;
   isLoading: boolean;
   error: string | null;
+  showHelp: boolean;
   notifications: Array<{ id: string; type: 'success' | 'error' | 'info'; message: string }>;
 
   setDevices: (devices: Device[]) => void;
@@ -20,10 +21,14 @@ interface AppState {
   setIsDragging: (isDragging: boolean) => void;
   setIsLoading: (isLoading: boolean) => void;
   setError: (error: string | null) => void;
+  setShowHelp: (show: boolean) => void;
 
   addTransfer: (task: TransferTask) => void;
   updateTransfer: (task: TransferTask) => void;
   clearTransfers: () => void;
+  pauseAllTransfers: () => Promise<void>;
+  resumeAllTransfers: () => Promise<void>;
+  refreshDevices: () => Promise<void>;
   addPendingRequest: (request: TransferRequest) => void;
   removePendingRequest: (taskId: string) => void;
   acceptRequest: (taskId: string) => Promise<void>;
@@ -47,6 +52,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   isDragging: false,
   isLoading: false,
   error: null,
+  showHelp: false,
   notifications: [],
 
   setDevices: (devices) => set({ devices }),
@@ -66,6 +72,38 @@ export const useAppStore = create<AppState>((set, get) => ({
   setIsDragging: (isDragging) => set({ isDragging }),
   setIsLoading: (isLoading) => set({ isLoading }),
   setError: (error) => set({ error }),
+  setShowHelp: (show) => set({ showHelp: show }),
+
+  pauseAllTransfers: async () => {
+    try {
+      await window.lanTransferAPI.pauseAllTransfers();
+      get().addNotification('info', '已暂停所有传输');
+    } catch (err) {
+      get().addNotification('error', '暂停传输失败');
+    }
+  },
+
+  resumeAllTransfers: async () => {
+    try {
+      await window.lanTransferAPI.resumeAllTransfers();
+      get().addNotification('info', '已继续所有传输');
+    } catch (err) {
+      get().addNotification('error', '继续传输失败');
+    }
+  },
+
+  refreshDevices: async () => {
+    try {
+      set({ isLoading: true });
+      const devices = await window.lanTransferAPI.refreshDevices();
+      set({ devices });
+      get().addNotification('success', `已刷新，发现 ${devices.length} 台设备`);
+    } catch (err) {
+      get().addNotification('error', '刷新设备列表失败');
+    } finally {
+      set({ isLoading: false });
+    }
+  },
 
   addTransfer: (task) => {
     const transfers = [...get().transfers, task];

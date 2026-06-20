@@ -36,6 +36,15 @@ const api = {
   resumeTransfer: (taskId: string): Promise<boolean> =>
     ipcRenderer.invoke(IPC_CHANNELS.RESUME_TRANSFER, taskId),
 
+  pauseAllTransfers: (): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS.PAUSE_ALL_TRANSFERS),
+
+  resumeAllTransfers: (): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS.RESUME_ALL_TRANSFERS),
+
+  refreshDevices: (): Promise<Device[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.REFRESH_DEVICES),
+
   cancelTransfer: (taskId: string): Promise<boolean> =>
     ipcRenderer.invoke(IPC_CHANNELS.CANCEL_TRANSFER, taskId),
 

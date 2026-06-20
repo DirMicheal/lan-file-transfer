@@ -4,7 +4,7 @@ import { TransferTask } from '@shared/types';
 import { formatBytes, formatSpeed } from '@shared/utils';
 
 const TransferList: React.FC = () => {
-  const { transfers, clearTransfers, addNotification } = useAppStore();
+  const { transfers, clearTransfers, addNotification, pauseAllTransfers, resumeAllTransfers } = useAppStore();
 
   const handlePause = async (taskId: string) => {
     await window.lanTransferAPI.pauseTransfer(taskId);
@@ -25,8 +25,23 @@ const TransferList: React.FC = () => {
   };
 
   const handleOpenDownloads = async () => {
-    await window.lanTransferAPI.openDownloadDir();
+    try {
+      await window.lanTransferAPI.openDownloadDir();
+    } catch (err) {
+      addNotification('error', '打开下载目录失败');
+    }
   };
+
+  const handlePauseAll = async () => {
+    await pauseAllTransfers();
+  };
+
+  const handleResumeAll = async () => {
+    await resumeAllTransfers();
+  };
+
+  const hasTransferring = transfers.some((t) => t.status === 'transferring');
+  const hasPaused = transfers.some((t) => t.status === 'paused');
 
   const getStatusText = (status: TransferTask['status']) => {
     const map: Record<string, string> = {
@@ -57,10 +72,20 @@ const TransferList: React.FC = () => {
     <div>
       <div className="page-header">
         <h1 className="page-title">传输管理</h1>
-        <div style={{ display: 'flex', gap: '10px' }}>
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
           <button className="btn btn-secondary" onClick={handleOpenDownloads}>
             📂 打开下载目录
           </button>
+          {hasTransferring && (
+            <button className="btn btn-secondary" onClick={handlePauseAll}>
+              ⏸️ 暂停所有
+            </button>
+          )}
+          {hasPaused && (
+            <button className="btn btn-secondary" onClick={handleResumeAll}>
+              ▶️ 继续所有
+            </button>
+          )}
           <button className="btn btn-secondary" onClick={handleClear}>
             🗑️ 清除历史
           </button>

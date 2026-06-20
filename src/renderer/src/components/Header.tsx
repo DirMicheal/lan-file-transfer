@@ -2,7 +2,11 @@ import React from 'react';
 import { useAppStore } from '../store/useAppStore';
 
 const Header: React.FC = () => {
-  const { settings, isLoading } = useAppStore();
+  const { settings, isLoading, setShowHelp } = useAppStore();
+
+  const handleHelp = () => {
+    setShowHelp(true);
+  };
 
   return (
     <header className="header">
@@ -17,6 +21,13 @@ const Header: React.FC = () => {
       </div>
       <div className="header-actions">
         {isLoading && <div className="loading-spinner" style={{ width: '24px', height: '24px' }} />}
+        <button
+          className="btn btn-secondary"
+          onClick={handleHelp}
+          style={{ marginLeft: '8px', padding: '6px 12px', fontSize: '13px' }}
+        >
+          ❓ 帮助
+        </button>
       </div>
     </header>
   );

@@ -12,6 +12,7 @@ const DeviceList: React.FC = () => {
     sendFile,
     broadcastFile,
     addNotification,
+    refreshDevices,
   } = useAppStore();
   const [selectedDevices, setSelectedDevices] = useState<Set<string>>(new Set());
 
@@ -100,6 +101,10 @@ const DeviceList: React.FC = () => {
     }
   };
 
+  const handleRefresh = async () => {
+    await refreshDevices();
+  };
+
   const getDeviceIcon = (os?: string) => {
     if (!os) return '💻';
     if (os.includes('win')) return '🪟';
@@ -113,6 +118,9 @@ const DeviceList: React.FC = () => {
       <div className="page-header">
         <h1 className="page-title">在线设备</h1>
         <div style={{ display: 'flex', gap: '10px' }}>
+          <button className="btn btn-secondary" onClick={handleRefresh}>
+            🔄 刷新列表
+          </button>
           <button className="btn btn-secondary" onClick={handleSelectFiles}>
             📁 选择文件
           </button>

@@ -247,6 +247,15 @@ export class TransferService extends EventEmitter {
     }
   }
 
+  async pauseAllTransfers(): Promise<void> {
+    const tasks = this.getTasks();
+    for (const task of tasks) {
+      if (task.status === 'transferring') {
+        await this.pauseTransfer(task.id);
+      }
+    }
+  }
+
   async resumeTransfer(taskId: string): Promise<void> {
     const session = this.sessions.get(taskId);
     if (session) {
@@ -258,6 +267,15 @@ export class TransferService extends EventEmitter {
         this.emit('transfer-updated', task);
       }
       this.processNextChunk(taskId);
+    }
+  }
+
+  async resumeAllTransfers(): Promise<void> {
+    const tasks = this.getTasks();
+    for (const task of tasks) {
+      if (task.status === 'paused') {
+        await this.resumeTransfer(task.id);
+      }
     }
   }
 

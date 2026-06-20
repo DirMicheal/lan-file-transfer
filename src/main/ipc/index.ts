@@ -69,6 +69,22 @@ export function setupIpcHandlers(
     return true;
   });
 
+  ipcMain.handle(IPC_CHANNELS.PAUSE_ALL_TRANSFERS, async () => {
+    await transferService.pauseAllTransfers();
+    return true;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.RESUME_ALL_TRANSFERS, async () => {
+    await transferService.resumeAllTransfers();
+    return true;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.REFRESH_DEVICES, async () => {
+    await discoveryService.stop();
+    await discoveryService.start();
+    return discoveryService.getDevices();
+  });
+
   ipcMain.handle(IPC_CHANNELS.GET_TRANSFERS, () => {
     return transferService.getTasks();
   });
@@ -84,7 +100,19 @@ export function setupIpcHandlers(
   });
 
   ipcMain.handle(IPC_CHANNELS.SELECT_DOWNLOAD_DIR, async () => {
-    return await settingsService.selectDownloadDir();
+    const { dialog } = require('electron');
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory'],
+      title: '选择下载目录',
+    });
+
+    if (!result.canceled && result.filePaths.length > 0) {
+      const dir = result.filePaths[0];
+      settingsService.updateSettings({ downloadDir: dir });
+      return dir;
+    }
+
+    return null;
   });
 
   ipcMain.handle(IPC_CHANNELS.SELECT_FILES, async () => {
