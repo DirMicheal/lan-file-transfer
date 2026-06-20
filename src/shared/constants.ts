@@ -58,4 +58,7 @@ export const MESSAGE_TYPES = {
   CHUNK_RESPONSE: 'chunk-response',
   CHUNK_ACK: 'chunk-ack',
   HEARTBEAT: 'heartbeat',
+  RESUME_OFFER: 'resume-offer',
+  RESUME_CONFIRM: 'resume-confirm',
+  RESUME_REJECT: 'resume-reject',
 } as const;

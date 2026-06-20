@@ -2,9 +2,22 @@ import * as net from 'net';
 import * as fs from 'fs';
 import * as path from 'path';
 import { EventEmitter } from 'events';
-import { Device, FileInfo, TransferTask, AppSettings, ChunkInfo, TransferRequest } from '../../shared/types';
+import { Device, FileInfo, TransferTask, AppSettings, ChunkInfo, TransferRequest, TransferProgress, ResumeOffer, ResumeConfirm } from '../../shared/types';
 import { MESSAGE_TYPES, MAX_RETRIES, TRANSFER_TIMEOUT, REQUEST_TIMEOUT } from '../../shared/constants';
-import { generateId, getFileInfo, ensureDir, fileExists, getTempFilePath, deleteFile } from '../../shared/utils';
+import {
+  generateId,
+  getFileInfo,
+  ensureDir,
+  fileExists,
+  getTempFilePath,
+  deleteFile,
+  getProgressFilePath,
+  saveTransferProgress,
+  loadTransferProgress,
+  deleteTransferProgress,
+  getCompletedChunks,
+  canResumeTransfer,
+} from '../../shared/utils';
 import {
   generateAESKey,
   encryptWithPublicKey,
@@ -19,6 +32,8 @@ interface PendingRequest {
   task: TransferTask;
   timer: NodeJS.Timeout;
   encryptionKey: string;
+  resumeNegotiating?: boolean;
+  canResume?: boolean;
 }
 
 interface TransferSession {
@@ -26,16 +41,19 @@ interface TransferSession {
   socket: net.Socket;
   task: TransferTask;
   fileStream?: fs.WriteStream | fs.ReadStream;
+  fileDescriptor?: number;
   currentChunk: number;
   totalChunks: number;
-  ackQueue: Set<number>;
+  completedChunks: Set<number>;
   timer: NodeJS.Timeout;
   isPaused: boolean;
   encryptionKey: string;
-  iv?: string;
-  authTag?: string;
   startTime: number;
   lastTransferredBytes: number;
+  isResuming: boolean;
+  resumeNegotiated: boolean;
+  progressFilePath: string;
+  filePath: string;
 }
 
 export class TransferService extends EventEmitter {
@@ -326,8 +344,16 @@ export class TransferService extends EventEmitter {
         case MESSAGE_TYPES.CHUNK_ACK:
           this.handleChunkAck(message);
           break;
+        case MESSAGE_TYPES.RESUME_OFFER:
+          this.handleResumeOffer(message, socket);
+          break;
+        case MESSAGE_TYPES.RESUME_CONFIRM:
+          this.handleResumeConfirm(message);
+          break;
+        case MESSAGE_TYPES.RESUME_REJECT:
+          this.handleResumeReject(message);
+          break;
         default:
-          // Unknown message type
           break;
       }
     } catch (err) {
@@ -406,7 +432,53 @@ export class TransferService extends EventEmitter {
     task.startTime = Date.now();
     this.emit('transfer-updated', task);
 
-    this.createSendSession(task, socket, pending.encryptionKey);
+    if (this.settings.autoResume) {
+      this.sendResumeOffer(task, socket, pending.encryptionKey);
+    } else {
+      this.createSendSession(task, socket, pending.encryptionKey, new Set());
+    }
+  }
+
+  private async sendResumeOffer(task: TransferTask, socket: net.Socket, encryptionKey: string): Promise<void> {
+    try {
+      const filePath = task.file.path!;
+      const existingProgress = await loadTransferProgress(filePath);
+
+      const totalChunks = Math.ceil(task.totalBytes / this.settings.chunkSize);
+      const completedChunks = getCompletedChunks(existingProgress);
+      const transferredBytes = completedChunks.size * this.settings.chunkSize;
+
+      const resumeOffer: ResumeOffer = {
+        taskId: task.id,
+        fileId: task.file.id,
+        fileName: task.file.name,
+        fileSize: task.file.size,
+        fileHash: task.file.hash || '',
+        chunkSize: this.settings.chunkSize,
+        completedChunks: Array.from(completedChunks),
+        transferredBytes: Math.min(transferredBytes, task.totalBytes),
+      };
+
+      const offerMessage = {
+        type: MESSAGE_TYPES.RESUME_OFFER,
+        data: resumeOffer,
+        timestamp: Date.now(),
+      };
+
+      const pending: PendingRequest = {
+        task,
+        timer: setTimeout(() => {
+          this.createSendSession(task, socket, encryptionKey, new Set());
+        }, REQUEST_TIMEOUT),
+        encryptionKey,
+        resumeNegotiating: true,
+      };
+
+      this.pendingRequests.set(task.id, pending);
+      socket.write(JSON.stringify(offerMessage) + '\n');
+    } catch (err) {
+      this.createSendSession(task, socket, encryptionKey, new Set());
+    }
   }
 
   private handleTransferReject(message: any): void {
@@ -426,11 +498,168 @@ export class TransferService extends EventEmitter {
     this.updateTaskStatus(taskId, 'cancelled');
   }
 
+  private async handleResumeOffer(message: any, socket: net.Socket): Promise<void> {
+    const offer: ResumeOffer = message.data;
+    const { taskId, fileId, fileSize, fileHash, chunkSize, completedChunks } = offer;
+
+    const pending = this.pendingRequests.get(taskId);
+    if (!pending) return;
+
+    clearTimeout(pending.timer);
+    pending.resumeNegotiating = true;
+
+    try {
+      const downloadDir = this.settings.downloadDir || require('../../shared/utils').getDefaultDownloadDir();
+      const filePath = path.join(downloadDir, offer.fileName);
+      const exists = await fileExists(filePath);
+
+      let localCompletedChunks: Set<number> = new Set();
+      let canResume = false;
+
+      if (exists && this.settings.autoResume) {
+        const existingProgress = await loadTransferProgress(filePath);
+        canResume = canResumeTransfer(
+          existingProgress,
+          fileId,
+          fileSize,
+          fileHash,
+          chunkSize
+        );
+        if (canResume && existingProgress) {
+          localCompletedChunks = new Set(existingProgress.completedChunks);
+        }
+      }
+
+      const commonCompleted = new Set<number>();
+      const senderCompleted = new Set(completedChunks);
+      for (const chunk of localCompletedChunks) {
+        if (senderCompleted.has(chunk)) {
+          commonCompleted.add(chunk);
+        }
+      }
+
+      const confirm: ResumeConfirm = {
+        taskId,
+        canResume: commonCompleted.size > 0,
+        completedChunks: Array.from(commonCompleted),
+        reason: commonCompleted.size > 0 ? undefined : 'No common completed chunks',
+      };
+
+      const confirmMessage = {
+        type: MESSAGE_TYPES.RESUME_CONFIRM,
+        data: confirm,
+        timestamp: Date.now(),
+      };
+
+      socket.write(JSON.stringify(confirmMessage) + '\n');
+
+      pending.canResume = confirm.canResume;
+      pending.timer = setTimeout(() => {
+        this.pendingRequests.delete(taskId);
+      }, REQUEST_TIMEOUT);
+
+      setTimeout(() => {
+        if (this.pendingRequests.has(taskId)) {
+          this.finalizeAcceptTransfer(taskId, commonCompleted);
+        }
+      }, 500);
+    } catch (err) {
+      const rejectMessage = {
+        type: MESSAGE_TYPES.RESUME_REJECT,
+        data: { taskId, reason: 'Error processing resume offer' },
+        timestamp: Date.now(),
+      };
+      socket.write(JSON.stringify(rejectMessage) + '\n');
+      this.finalizeAcceptTransfer(taskId, new Set());
+    }
+  }
+
+  private handleResumeConfirm(message: any): void {
+    const confirm: ResumeConfirm = message.data;
+    const { taskId, canResume, completedChunks } = confirm;
+
+    const pending = this.pendingRequests.get(taskId);
+    if (!pending || !pending.resumeNegotiating) return;
+
+    clearTimeout(pending.timer);
+    this.pendingRequests.delete(taskId);
+
+    const sessionSocket = this.findSocketByTaskId(taskId);
+    if (!sessionSocket) return;
+
+    this.createSendSession(
+      pending.task,
+      sessionSocket,
+      pending.encryptionKey,
+      new Set(completedChunks)
+    );
+
+    if (canResume && completedChunks.length > 0) {
+      pending.task.resumed = true;
+      pending.task.transferredBytes = completedChunks.length * this.settings.chunkSize;
+      pending.task.progress = Math.min((pending.task.transferredBytes / pending.task.totalBytes) * 100, 100);
+      this.emit('transfer-updated', pending.task);
+    }
+  }
+
+  private handleResumeReject(message: any): void {
+    const { taskId } = message.data;
+    const pending = this.pendingRequests.get(taskId);
+    if (!pending || !pending.resumeNegotiating) return;
+
+    clearTimeout(pending.timer);
+    this.pendingRequests.delete(taskId);
+
+    const sessionSocket = this.findSocketByTaskId(taskId);
+    if (sessionSocket) {
+      this.createSendSession(pending.task, sessionSocket, pending.encryptionKey, new Set());
+    }
+  }
+
+  private findSocketByTaskId(taskId: string): net.Socket | null {
+    for (const session of this.sessions.values()) {
+      if (session.taskId === taskId) {
+        return session.socket;
+      }
+    }
+    return null;
+  }
+
+  private finalizeAcceptTransfer(taskId: string, completedChunks: Set<number>): void {
+    const pending = this.pendingRequests.get(taskId);
+    if (!pending) return;
+
+    clearTimeout(pending.timer);
+    this.pendingRequests.delete(taskId);
+
+    const task = pending.task;
+    task.status = 'transferring';
+    task.startTime = Date.now();
+
+    if (completedChunks.size > 0) {
+      task.resumed = true;
+      task.transferredBytes = completedChunks.size * this.settings.chunkSize;
+      task.progress = Math.min((task.transferredBytes / task.totalBytes) * 100, 100);
+    }
+
+    this.emit('transfer-updated', task);
+
+    const socket = this.findSocketByTaskId(taskId);
+    if (!socket) return;
+
+    this.createReceiveSession(task, socket, pending.encryptionKey, completedChunks);
+  }
+
   private handleChunkResponse(message: any): void {
     const { taskId, chunkIndex, data, hash, iv, authTag } = message.data;
     const session = this.sessions.get(taskId);
 
     if (!session || session.isPaused) return;
+
+    if (session.completedChunks.has(chunkIndex)) {
+      this.requestNextMissingChunk(taskId);
+      return;
+    }
 
     try {
       let chunkData: Buffer = Buffer.from(data, 'base64');
@@ -447,47 +676,47 @@ export class TransferService extends EventEmitter {
 
       const computedHash = computeChunkHash(chunkData);
       if (computedHash !== hash) {
-        // Retry this chunk
         this.requestChunk(taskId, chunkIndex);
         return;
       }
 
-      if (session.fileStream && session.fileStream instanceof fs.WriteStream) {
-        const offset = chunkIndex * this.settings.chunkSize;
-        session.fileStream.write(chunkData, (err) => {
-          if (err) {
-            this.updateTaskStatus(taskId, 'failed', err.message);
-            this.cleanupSession(taskId);
-          } else {
-            session.ackQueue.add(chunkIndex);
+      const offset = chunkIndex * this.settings.chunkSize;
+      this.writeChunkToFile(session, chunkIndex, offset, chunkData)
+        .then(() => {
+          session.completedChunks.add(chunkIndex);
 
-            const task = this.tasks.get(taskId)!;
-            task.transferredBytes = Math.min(task.transferredBytes + chunkData.length, task.totalBytes);
-            task.progress = Math.min((task.transferredBytes / task.totalBytes) * 100, 100);
+          const task = this.tasks.get(taskId)!;
+          task.transferredBytes = Math.min(session.completedChunks.size * this.settings.chunkSize, task.totalBytes);
+          task.progress = Math.min((task.transferredBytes / task.totalBytes) * 100, 100);
 
-            const now = Date.now();
-            const elapsed = (now - session.startTime) / 1000;
-            if (elapsed > 0) {
-              task.speed = (task.transferredBytes - session.lastTransferredBytes) / elapsed;
-            }
-
-            this.emit('transfer-updated', task);
-
-            const ackMessage = {
-              type: MESSAGE_TYPES.CHUNK_ACK,
-              data: { taskId, chunkIndex, bytesReceived: task.transferredBytes },
-              timestamp: Date.now(),
-            };
-            session.socket.write(JSON.stringify(ackMessage) + '\n');
-
-            if (session.ackQueue.size >= session.totalChunks) {
-              this.completeReceive(taskId);
-            } else {
-              this.processNextChunk(taskId);
-            }
+          const now = Date.now();
+          const elapsed = (now - session.startTime) / 1000;
+          if (elapsed > 0) {
+            task.speed = (task.transferredBytes - session.lastTransferredBytes) / elapsed;
           }
+          session.lastTransferredBytes = task.transferredBytes;
+
+          this.emit('transfer-updated', task);
+
+          this.saveSessionProgress(taskId).catch(() => {});
+
+          const ackMessage = {
+            type: MESSAGE_TYPES.CHUNK_ACK,
+            data: { taskId, chunkIndex, bytesReceived: task.transferredBytes },
+            timestamp: Date.now(),
+          };
+          session.socket.write(JSON.stringify(ackMessage) + '\n');
+
+          if (session.completedChunks.size >= session.totalChunks) {
+            this.completeReceive(taskId);
+          } else {
+            this.requestNextMissingChunk(taskId);
+          }
+        })
+        .catch((err) => {
+          this.updateTaskStatus(taskId, 'failed', err.message);
+          this.cleanupSession(taskId);
         });
-      }
 
       clearTimeout(session.timer);
       session.timer = setTimeout(() => {
@@ -500,13 +729,67 @@ export class TransferService extends EventEmitter {
     }
   }
 
+  private writeChunkToFile(session: TransferSession, chunkIndex: number, offset: number, data: Buffer): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (session.fileDescriptor !== undefined) {
+        fs.write(session.fileDescriptor, data, 0, data.length, offset, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      } else {
+        reject(new Error('No file descriptor available'));
+      }
+    });
+  }
+
+  private requestNextMissingChunk(taskId: string): void {
+    const session = this.sessions.get(taskId);
+    if (!session || session.isPaused) return;
+
+    for (let i = 0; i < session.totalChunks; i++) {
+      if (!session.completedChunks.has(i)) {
+        this.requestChunk(taskId, i);
+        return;
+      }
+    }
+  }
+
+  private async saveSessionProgress(taskId: string): Promise<void> {
+    const session = this.sessions.get(taskId);
+    if (!session) return;
+
+    const task = this.tasks.get(taskId);
+    if (!task) return;
+
+    const progress: TransferProgress = {
+      taskId,
+      fileId: task.file.id,
+      fileName: session.filePath,
+      fileSize: task.file.size,
+      fileHash: task.file.hash || '',
+      chunkSize: this.settings.chunkSize,
+      totalChunks: session.totalChunks,
+      completedChunks: Array.from(session.completedChunks),
+      transferredBytes: task.transferredBytes,
+      encryptionEnabled: this.settings.encryptionEnabled,
+      encryptionAlgorithm: this.settings.encryptionAlgorithm,
+      lastModified: Date.now(),
+    };
+
+    try {
+      await saveTransferProgress(progress);
+    } catch (err) {
+      // Ignore progress save errors
+    }
+  }
+
   private handleChunkAck(message: any): void {
     const { taskId, chunkIndex, bytesReceived } = message.data;
     const session = this.sessions.get(taskId);
 
     if (!session || session.isPaused) return;
 
-    session.ackQueue.add(chunkIndex);
+    session.completedChunks.add(chunkIndex);
 
     const task = this.tasks.get(taskId)!;
     task.transferredBytes = bytesReceived;
@@ -517,18 +800,22 @@ export class TransferService extends EventEmitter {
     if (elapsed > 0) {
       task.speed = (task.transferredBytes - session.lastTransferredBytes) / elapsed;
     }
+    session.lastTransferredBytes = task.transferredBytes;
 
     this.emit('transfer-updated', task);
 
-    if (session.ackQueue.size >= session.totalChunks) {
+    this.saveSessionProgress(taskId).catch(() => {});
+
+    if (session.completedChunks.size >= session.totalChunks) {
       this.completeSend(taskId);
     } else {
       this.processNextChunk(taskId);
     }
   }
 
-  private createSendSession(task: TransferTask, socket: net.Socket, encryptionKey: string): void {
+  private createSendSession(task: TransferTask, socket: net.Socket, encryptionKey: string, completedChunks: Set<number> = new Set()): void {
     const totalChunks = Math.ceil(task.totalBytes / this.settings.chunkSize);
+    const filePath = task.file.path!;
 
     const session: TransferSession = {
       taskId: task.id,
@@ -536,7 +823,7 @@ export class TransferService extends EventEmitter {
       task,
       currentChunk: 0,
       totalChunks,
-      ackQueue: new Set(),
+      completedChunks: new Set(completedChunks),
       timer: setTimeout(() => {
         this.updateTaskStatus(task.id, 'failed', 'Transfer timeout');
         this.cleanupSession(task.id);
@@ -544,11 +831,15 @@ export class TransferService extends EventEmitter {
       isPaused: false,
       encryptionKey,
       startTime: Date.now(),
-      lastTransferredBytes: 0,
+      lastTransferredBytes: task.transferredBytes || 0,
+      isResuming: completedChunks.size > 0,
+      resumeNegotiated: true,
+      progressFilePath: getProgressFilePath(filePath),
+      filePath,
     };
 
     try {
-      session.fileStream = fs.createReadStream(task.file.path!, {
+      session.fileStream = fs.createReadStream(filePath, {
         highWaterMark: this.settings.chunkSize,
       });
 
@@ -565,7 +856,7 @@ export class TransferService extends EventEmitter {
     }
   }
 
-  private createReceiveSession(task: TransferTask, socket: net.Socket, encryptionKey: string): void {
+  private createReceiveSession(task: TransferTask, socket: net.Socket, encryptionKey: string, completedChunks: Set<number> = new Set()): void {
     const totalChunks = Math.ceil(task.totalBytes / this.settings.chunkSize);
     const downloadDir = this.settings.downloadDir || require('../../shared/utils').getDefaultDownloadDir();
     const filePath = path.join(downloadDir, task.file.name);
@@ -576,7 +867,7 @@ export class TransferService extends EventEmitter {
       task,
       currentChunk: 0,
       totalChunks,
-      ackQueue: new Set(),
+      completedChunks: new Set(completedChunks),
       timer: setTimeout(() => {
         this.updateTaskStatus(task.id, 'failed', 'Transfer timeout');
         this.cleanupSession(task.id);
@@ -584,22 +875,38 @@ export class TransferService extends EventEmitter {
       isPaused: false,
       encryptionKey,
       startTime: Date.now(),
-      lastTransferredBytes: 0,
+      lastTransferredBytes: task.transferredBytes || 0,
+      isResuming: completedChunks.size > 0,
+      resumeNegotiated: true,
+      progressFilePath: getProgressFilePath(filePath),
+      filePath,
     };
 
     ensureDir(downloadDir)
-      .then(() => {
-        session.fileStream = fs.createWriteStream(filePath);
-
-        session.fileStream.on('error', (err) => {
-          this.updateTaskStatus(task.id, 'failed', err.message);
-          this.cleanupSession(task.id);
+      .then(async () => {
+        const fileExists = await new Promise<boolean>((resolve) => {
+          fs.access(filePath, fs.constants.F_OK, (err) => resolve(!err));
         });
+
+        const flags = fileExists ? 'r+' : 'w';
+        session.fileDescriptor = fs.openSync(filePath, flags);
+
+        if (!fileExists && totalChunks > 0) {
+          try {
+            fs.ftruncateSync(session.fileDescriptor, task.file.size);
+          } catch (err) {
+            // Ignore ftruncate errors, will write sequentially
+          }
+        }
 
         this.sessions.set(task.id, session);
         this.activeTransfers.add(task.id);
 
-        this.requestChunk(task.id, 0);
+        if (completedChunks.size > 0 && completedChunks.size < totalChunks) {
+          this.requestNextMissingChunk(task.id);
+        } else {
+          this.requestChunk(task.id, 0);
+        }
       })
       .catch((err) => {
         this.updateTaskStatus(task.id, 'failed', err.message);
@@ -622,48 +929,79 @@ export class TransferService extends EventEmitter {
     const nextChunk = this.findNextUnacknowledgedChunk(session);
     if (nextChunk >= session.totalChunks) return;
 
+    const offset = nextChunk * this.settings.chunkSize;
     const readStream = session.fileStream as fs.ReadStream;
-    const chunk = readStream.read(this.settings.chunkSize);
 
-    if (chunk === null) {
-      readStream.once('readable', () => {
-        this.sendNextChunk(taskId);
-      });
-      return;
-    }
+    this.readChunkFromFile(session, offset, nextChunk)
+      .then((chunk) => {
+        if (!chunk) {
+          this.sendNextChunk(taskId);
+          return;
+        }
 
-    let dataToSend = chunk;
-    let iv: string | undefined;
-    let authTag: string | undefined;
+        let dataToSend = chunk;
+        let iv: string | undefined;
+        let authTag: string | undefined;
 
-    if (this.settings.encryptionEnabled && session.encryptionKey) {
-      const encrypted = encryptAES(chunk, session.encryptionKey, this.settings.encryptionAlgorithm);
-      dataToSend = encrypted.encrypted;
-      iv = encrypted.iv;
-      authTag = encrypted.authTag;
-    }
+        if (this.settings.encryptionEnabled && session.encryptionKey) {
+          const encrypted = encryptAES(chunk, session.encryptionKey, this.settings.encryptionAlgorithm);
+          dataToSend = encrypted.encrypted;
+          iv = encrypted.iv;
+          authTag = encrypted.authTag;
+        }
 
-    const hash = computeChunkHash(chunk);
+        const hash = computeChunkHash(chunk);
 
-    const chunkMessage = {
-      type: MESSAGE_TYPES.CHUNK_RESPONSE,
-      data: {
-        taskId,
-        chunkIndex: session.currentChunk,
-        data: dataToSend.toString('base64'),
-        hash,
-        iv,
-        authTag,
-      },
-      timestamp: Date.now(),
-    };
+        const chunkMessage = {
+          type: MESSAGE_TYPES.CHUNK_RESPONSE,
+          data: {
+            taskId,
+            chunkIndex: nextChunk,
+            data: dataToSend.toString('base64'),
+            hash,
+            iv,
+            authTag,
+          },
+          timestamp: Date.now(),
+        };
 
-    session.socket.write(JSON.stringify(chunkMessage) + '\n', (err) => {
-      if (err) {
+        session.socket.write(JSON.stringify(chunkMessage) + '\n', (err) => {
+          if (err) {
+            this.updateTaskStatus(taskId, 'failed', err.message);
+            this.cleanupSession(taskId);
+          } else {
+            session.currentChunk = nextChunk + 1;
+            this.processNextChunk(taskId);
+          }
+        });
+      })
+      .catch((err) => {
         this.updateTaskStatus(taskId, 'failed', err.message);
         this.cleanupSession(taskId);
+      });
+  }
+
+  private readChunkFromFile(session: TransferSession, offset: number, chunkIndex: number): Promise<Buffer | null> {
+    return new Promise((resolve, reject) => {
+      const readStream = session.fileStream as fs.ReadStream;
+      const fd = (readStream as any).fd;
+
+      if (fd !== undefined) {
+        const buffer = Buffer.alloc(this.settings.chunkSize);
+        fs.read(fd, buffer, 0, this.settings.chunkSize, offset, (err, bytesRead) => {
+          if (err) reject(err);
+          else if (bytesRead === 0) resolve(null);
+          else resolve(buffer.slice(0, bytesRead));
+        });
       } else {
-        session.currentChunk++;
+        readStream.once('open', (fileFd) => {
+          const buffer = Buffer.alloc(this.settings.chunkSize);
+          fs.read(fileFd, buffer, 0, this.settings.chunkSize, offset, (err, bytesRead) => {
+            if (err) reject(err);
+            else if (bytesRead === 0) resolve(null);
+            else resolve(buffer.slice(0, bytesRead));
+          });
+        });
       }
     });
   }
@@ -683,7 +1021,7 @@ export class TransferService extends EventEmitter {
 
   private findNextUnacknowledgedChunk(session: TransferSession): number {
     for (let i = 0; i < session.totalChunks; i++) {
-      if (!session.ackQueue.has(i)) {
+      if (!session.completedChunks.has(i)) {
         return i;
       }
     }
@@ -702,6 +1040,9 @@ export class TransferService extends EventEmitter {
     session.socket.write(JSON.stringify(completeMessage) + '\n');
 
     this.updateTaskStatus(taskId, 'completed');
+
+    deleteTransferProgress(session.filePath).catch(() => {});
+
     this.cleanupSession(taskId);
   }
 
@@ -709,20 +1050,28 @@ export class TransferService extends EventEmitter {
     const session = this.sessions.get(taskId);
     if (!session) return;
 
-    const downloadDir = this.settings.downloadDir || require('../../shared/utils').getDefaultDownloadDir();
-    const filePath = path.join(downloadDir, session.task.file.name);
+    try {
+      if (session.fileDescriptor !== undefined) {
+        fs.closeSync(session.fileDescriptor);
+        session.fileDescriptor = undefined;
+      }
 
-    if (session.fileStream && session.fileStream instanceof fs.WriteStream) {
-      session.fileStream.end();
+      if (session.fileStream && session.fileStream instanceof fs.WriteStream) {
+        session.fileStream.end();
+      }
+    } catch (err) {
+      // Ignore file close errors
     }
 
     try {
-      const actualHash = await computeFileHash(filePath);
+      const actualHash = await computeFileHash(session.filePath);
       if (session.task.file.hash && actualHash !== session.task.file.hash) {
         this.updateTaskStatus(taskId, 'failed', 'File integrity check failed');
-        await deleteFile(filePath);
+        await deleteFile(session.filePath);
+        await deleteTransferProgress(session.filePath);
       } else {
         this.updateTaskStatus(taskId, 'completed');
+        await deleteTransferProgress(session.filePath);
       }
     } catch (err) {
       this.updateTaskStatus(taskId, 'failed', (err as Error).message);
@@ -736,12 +1085,31 @@ export class TransferService extends EventEmitter {
     if (session) {
       clearTimeout(session.timer);
 
+      this.saveSessionProgress(taskId).catch(() => {});
+
+      try {
+        if (session.fileDescriptor !== undefined) {
+          fs.closeSync(session.fileDescriptor);
+          session.fileDescriptor = undefined;
+        }
+      } catch (err) {
+        // Ignore file close errors
+      }
+
       if (session.fileStream) {
-        session.fileStream.close();
+        try {
+          session.fileStream.close();
+        } catch (err) {
+          // Ignore
+        }
       }
 
       if (session.socket && !session.socket.destroyed) {
-        session.socket.destroy();
+        try {
+          session.socket.destroy();
+        } catch (err) {
+          // Ignore
+        }
       }
 
       this.sessions.delete(taskId);

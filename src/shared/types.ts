@@ -84,3 +84,36 @@ export interface ChunkInfo {
   hash: string;
   data?: Buffer;
 }
+
+export interface TransferProgress {
+  taskId: string;
+  fileId: string;
+  fileName: string;
+  fileSize: number;
+  fileHash: string;
+  chunkSize: number;
+  totalChunks: number;
+  completedChunks: number[];
+  transferredBytes: number;
+  encryptionEnabled: boolean;
+  encryptionAlgorithm: string;
+  lastModified: number;
+}
+
+export interface ResumeOffer {
+  taskId: string;
+  fileId: string;
+  fileName: string;
+  fileSize: number;
+  fileHash: string;
+  chunkSize: number;
+  completedChunks: number[];
+  transferredBytes: number;
+}
+
+export interface ResumeConfirm {
+  taskId: string;
+  canResume: boolean;
+  completedChunks: number[];
+  reason?: string;
+}

@@ -2,7 +2,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { nanoid } from 'nanoid';
-import { FileInfo } from './types';
+import { FileInfo, TransferProgress } from './types';
 
 export function getLocalIP(): string {
   const interfaces = os.networkInterfaces();
@@ -147,4 +147,59 @@ export function parseJsonSafe<T>(str: string, defaultValue: T): T {
   } catch {
     return defaultValue;
   }
+}
+
+export function getProgressFilePath(filePath: string): string {
+  return `${filePath}.progress`;
+}
+
+export function saveTransferProgress(progress: TransferProgress): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const progressPath = getProgressFilePath(progress.fileName);
+    const data = JSON.stringify(progress, null, 2);
+    fs.writeFile(progressPath, data, 'utf8', (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+export function loadTransferProgress(filePath: string): Promise<TransferProgress | null> {
+  return new Promise((resolve) => {
+    const progressPath = getProgressFilePath(filePath);
+    fs.readFile(progressPath, 'utf8', (err, data) => {
+      if (err) resolve(null);
+      else {
+        const parsed = parseJsonSafe(data, null) as TransferProgress | null;
+        resolve(parsed);
+      }
+    });
+  });
+}
+
+export function deleteTransferProgress(filePath: string): Promise<void> {
+  return new Promise((resolve) => {
+    const progressPath = getProgressFilePath(filePath);
+    fs.unlink(progressPath, () => resolve());
+  });
+}
+
+export function getCompletedChunks(progress: TransferProgress | null): Set<number> {
+  if (!progress) return new Set();
+  return new Set(progress.completedChunks);
+}
+
+export function canResumeTransfer(
+  existingProgress: TransferProgress | null,
+  fileId: string,
+  fileSize: number,
+  fileHash: string,
+  chunkSize: number
+): boolean {
+  if (!existingProgress) return false;
+  if (existingProgress.fileId !== fileId) return false;
+  if (existingProgress.fileSize !== fileSize) return false;
+  if (existingProgress.fileHash && fileHash && existingProgress.fileHash !== fileHash) return false;
+  if (existingProgress.chunkSize !== chunkSize) return false;
+  return existingProgress.completedChunks.length > 0;
 }
